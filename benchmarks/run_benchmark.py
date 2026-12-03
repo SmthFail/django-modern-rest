@@ -2,51 +2,104 @@ import gc
 import re
 import subprocess
 import time
+from pathlib import Path
 
 from apps import config
 from tabulate import tabulate
 
-_ASYNC_COMMAND = (
-    'gunicorn',
-    'apps.{0}:async_app',
-    '--workers',
-    str(config.WORKERS),
-    '--worker-class',
-    'uvicorn_worker.UvicornWorker',
-)
-_ASYNC_ENDPOINT = ('/async/users/', 'POST', 'payload.json')
+_HOST, _PORT = config.HOST.removeprefix('http://').rsplit(':', maxsplit=1)
 
-_SYNC_COMMAND = (
-    'gunicorn',
-    'apps.{0}:sync_app',
-    '--workers',
-    str(config.WORKERS),
-    '--threads',
-    str(config.THREADS),
-)
+_ASYNC_ENDPOINT = ('/async/users/', 'POST', 'payload.json')
 _SYNC_ENDPOINT = ('/sync/users/', 'POST', 'payload.json')
 
+_MODE_COMMANDS = {
+    'async': (
+        'gunicorn',
+        '{target}',
+        '--workers',
+        str(config.WORKERS),
+        '--worker-class',
+        'uvicorn_worker.UvicornWorker',
+        '--bind',
+        f'{_HOST}:{_PORT}',
+    ),
+    'sync': (
+        'gunicorn',
+        '{target}',
+        '--workers',
+        str(config.WORKERS),
+        '--threads',
+        str(config.THREADS),
+        '--bind',
+        f'{_HOST}:{_PORT}',
+    ),
+    'rsgi': (
+        'granian',
+        '--interface',
+        'rsgi',
+        '--host',
+        _HOST,
+        '--port',
+        _PORT,
+        '--workers',
+        str(config.WORKERS),
+        '{target}',
+    ),
+    'asgi-granian': (
+        'granian',
+        '--interface',
+        'asginl',
+        '--host',
+        _HOST,
+        '--port',
+        _PORT,
+        '--workers',
+        str(config.WORKERS),
+        '{target}',
+    ),
+}
+
+_MODE_STACKS = {
+    'async': 'gunicorn+uvicorn',
+    'sync': 'gunicorn',
+    'asgi-granian': 'granian+asgi',
+    'rsgi': 'granian+rsgi',
+}
+
 _APPS = {
-    'dmr': (True, False),
-    'fastapi': (True,),
-    'drf': (False,),
-    'ninja': (True, False),
+    'dmr': {
+        'async': ('apps.dmr:async_app', _ASYNC_ENDPOINT),
+        'sync': ('apps.dmr:sync_app', _SYNC_ENDPOINT),
+        'asgi-granian': ('apps.dmr:async_app', _ASYNC_ENDPOINT),
+        'rsgi': ('apps.rsgi:application', _ASYNC_ENDPOINT),
+    },
+    'fastapi': {
+        'async': ('apps.fastapi:async_app', _ASYNC_ENDPOINT),
+    },
+    'drf': {
+        'sync': ('apps.drf:sync_app', _SYNC_ENDPOINT),
+    },
+    'ninja': {
+        'async': ('apps.ninja:async_app', _ASYNC_ENDPOINT),
+        'sync': ('apps.ninja:sync_app', _SYNC_ENDPOINT),
+    },
 }
 
 _Endpoint = tuple[str, str, str]
 
+_LOG_DIR = Path('/tmp/opencode')
 
-def _run_app(
-    app: str,
-    *,
-    is_async: bool,
-) -> subprocess.Popen[bytes]:
-    command = _ASYNC_COMMAND if is_async else _SYNC_COMMAND
-    return subprocess.Popen(
-        [part.format(app) for part in command],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
+
+def _run_app(app: str, mode: str) -> subprocess.Popen[bytes]:
+    target = _APPS[app][mode][0]
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    command = [part.format(target=target) for part in _MODE_COMMANDS[mode]]
+    with (_LOG_DIR / f'bench_{app}_{mode}.log').open('ab') as log:
+        return subprocess.Popen(
+            command,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
 
 
 def _request_command(endpoint: _Endpoint) -> list[str]:
@@ -147,16 +200,15 @@ def _stop_app(process: subprocess.Popen[bytes]) -> None:
 def run_benchmark() -> None:
     timings = []
     for app, modes in _APPS.items():
-        for is_async in modes:
-            print(f'Starting {app} {is_async=}')
-            endpoint = _ASYNC_ENDPOINT if is_async else _SYNC_ENDPOINT
-            process = _run_app(app, is_async=is_async)
+        for mode, (_target, endpoint) in modes.items():
+            print(f'Starting {app} {mode=}')
+            process = _run_app(app, mode)
             try:
                 _wait_for_app(app, process, endpoint)
-                print(f'Benching {app} {is_async=}')
+                print(f'Benching {app} {mode=}')
                 rps, tpr = _run_bench(endpoint)
                 print((rps, tpr))
-                timings.append([app, is_async, rps, tpr])
+                timings.append([app, mode, _MODE_STACKS[mode], rps, tpr])
             finally:
                 _stop_app(process)
             gc.collect()
@@ -164,7 +216,7 @@ def run_benchmark() -> None:
     print(
         tabulate(
             timings,
-            ['framework', 'is_async', 'rps', 'tpr ms'],
+            ['framework', 'mode', 'stack', 'rps', 'tpr ms'],
             tablefmt='github',
         ),
     )
