@@ -8,20 +8,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
-DEFAULT_HEADERS: list[tuple[str, str]] = [('host', 'testserver')]
-
-DEFAULT_SCOPE: dict[str, Any] = {
-    'proto': 'http',
-    'http_version': '1.1',
-    'rsgi_version': '0.1',
-    'scheme': 'http',
-    'method': 'get',
-    'path': '/ok/',
-    'query_string': '',
-    'authority': 'testserver',
-    'server': 'localhost:8000',
-    'client': '127.0.0.1:54321',
-}
+DEFAULT_HEADERS: tuple[tuple[str, str], ...] = (('host', 'testserver'),)
 
 
 class FakeHeaders:
@@ -45,12 +32,24 @@ class FakeHeaders:
 
 
 class FakeScope:
-    """RSGI scope built from ``DEFAULT_SCOPE`` plus keyword overrides."""
+    """RSGI scope built from the RSGI defaults plus keyword overrides."""
 
     def __init__(self, **overrides: Any) -> None:
         """Apply overrides onto the defaults, skipping property fields."""
         headers: Any = overrides.pop('headers', DEFAULT_HEADERS)
-        values = {**DEFAULT_SCOPE, **overrides}
+        defaults: dict[str, Any] = {
+            'proto': 'http',
+            'http_version': '1.1',
+            'rsgi_version': '0.1',
+            'scheme': 'http',
+            'method': 'get',
+            'path': '/ok/',
+            'query_string': '',
+            'authority': 'testserver',
+            'server': 'localhost:8000',
+            'client': '127.0.0.1:54321',
+        }
+        values = {**defaults, **overrides}
         for name, value in values.items():
             if isinstance(getattr(type(self), name, None), property):
                 continue
@@ -72,20 +71,38 @@ class BoomScope(FakeScope):
 
 
 class FakeTransport:
-    """Streaming transport recording everything sent through it."""
+    """Streaming transport recording everything sent through it.
 
-    def __init__(self) -> None:
-        """Start with empty byte and string send logs."""
+    With a ``disconnect_event``, the first ``send_bytes`` resolves it
+    and then hangs, modelling a client abort arriving mid-send.
+    """
+
+    def __init__(self, disconnect_event: Any = None) -> None:
+        """Start with empty send logs and an optional abort trigger."""
         self.sent_bytes: list[bytes] = []
         self.sent_str: list[str] = []
+        self._disconnect_event = disconnect_event
 
     async def send_bytes(self, data: bytes) -> None:
-        """Record ``data`` in ``sent_bytes``."""
+        """Record ``data``; abort mode resolves the event, then hangs."""
+        if self._disconnect_event is not None:
+            self._disconnect_event.set()
+            await asyncio.Event().wait()
         self.sent_bytes.append(data)
 
     async def send_str(self, data: str) -> None:
         """Record ``data`` in ``sent_str``."""
         self.sent_str.append(data)
+
+
+def _raise_on_release(release: asyncio.Event) -> Any:
+    """Awaitable that fails the disconnect watch once the test arms it."""
+
+    async def _boom() -> None:
+        await release.wait()
+        raise RuntimeError('watcher boom')
+
+    return _boom()
 
 
 class FakeProtocol:
@@ -99,8 +116,20 @@ class FakeProtocol:
         """Store body chunks, the disconnect mode, and a fresh transport."""
         self._chunks = list(chunks or [])
         self.calls: list[Any] = []
-        self.transport = FakeTransport()
         self._disconnect = disconnect
+        self._sent = asyncio.Event() if disconnect == 'on_send' else None
+        # ``transport`` is nulled out by the release test to prove the
+        # handler holds no reference, so the slot is untyped here:
+        self.transport: Any = FakeTransport(self._sent)
+        # granian hands the adapter a future, not a coroutine; the real
+        # ``asyncio.Future`` is created lazily in ``client_disconnect``,
+        # where a running loop is guaranteed:
+        self.future: asyncio.Future[Any] | None = None
+        #: armed by the test to fail the watcher once the process task
+        #: is provably suspended inside the response close:
+        self.watcher_release = (
+            asyncio.Event() if disconnect == 'raise' else None
+        )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         """Iterate the stored chunks as the incoming request body."""
@@ -140,14 +169,35 @@ class FakeProtocol:
     ) -> FakeTransport:
         """Record a ``response_stream`` call and hand out the transport."""
         self.calls.append(('response_stream', status, headers))
-        return self.transport
+        transport: FakeTransport = self.transport
+        return transport
 
-    async def client_disconnect(self) -> None:
-        """Return right away when disconnecting, otherwise block forever."""
-        if self._disconnect == 'now':
-            await asyncio.sleep(0)
-            return
-        await asyncio.Event().wait()
+    def client_disconnect(self) -> Any:
+        """Return the disconnect awaitable granian would hand the adapter.
+
+        ``future`` mode mimics granian's ``PyFutureAwaitable``: a plain
+        ``asyncio.Future``, created on the running loop, that is never
+        resolved -- ``ensure_future`` accepts it, and the adapter's
+        ``watcher.cancel()`` is what ends the watch.
+        """
+        if self._disconnect == 'future':
+            self.future = asyncio.get_running_loop().create_future()
+            return self.future
+        if self._disconnect == 'raise':
+            assert self.watcher_release is not None
+            return _raise_on_release(self.watcher_release)
+
+        async def _await_disconnect() -> None:
+            """Return right away when disconnecting, block otherwise."""
+            if self._disconnect == 'now':
+                await asyncio.sleep(0)
+                return
+            if self._sent is not None:
+                await self._sent.wait()
+                return
+            await asyncio.Event().wait()
+
+        return _await_disconnect()
 
 
 def make_scope(**overrides: Any) -> FakeScope:

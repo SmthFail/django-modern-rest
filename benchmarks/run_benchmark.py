@@ -1,6 +1,8 @@
 import gc
 import re
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -59,12 +61,15 @@ _MODE_COMMANDS = {
     ),
 }
 
+#: Report groups, in print order, keyed by server stack.
 _MODE_STACKS = {
     'async': 'gunicorn+uvicorn',
     'sync': 'gunicorn',
-    'asgi-granian': 'granian+asgi',
-    'rsgi': 'granian+rsgi',
+    'asgi-granian': 'granian',
+    'rsgi': 'granian',
 }
+
+_STACK_ORDER = tuple(dict.fromkeys(_MODE_STACKS.values()))
 
 _APPS = {
     'dmr': {
@@ -75,6 +80,7 @@ _APPS = {
     },
     'fastapi': {
         'async': ('apps.fastapi:async_app', _ASYNC_ENDPOINT),
+        'asgi-granian': ('apps.fastapi:async_app', _ASYNC_ENDPOINT),
     },
     'drf': {
         'sync': ('apps.drf:sync_app', _SYNC_ENDPOINT),
@@ -171,7 +177,10 @@ def _run_bench(endpoint: _Endpoint) -> tuple[float, float]:
         timeout=max(100, config.DURATION_SECONDS + 30),
     )
     if process.returncode != 0:
-        raise RuntimeError(process.returncode, process.stdout, process.stderr)
+        raise RuntimeError(
+            f'hey failed with code {process.returncode}: '
+            f'{process.stdout}\n{process.stderr}',
+        )
 
     output = process.stdout
     statuses = re.findall(r'\[(\d{3})\]\s+(\d+) responses', output)
@@ -180,11 +189,11 @@ def _run_bench(endpoint: _Endpoint) -> tuple[float, float]:
         or any(not 200 <= int(status) < 300 for status, _ in statuses)
         or 'Error distribution:' in output
     ):
-        raise RuntimeError(output)
+        raise RuntimeError(f'hey reported non-2xx responses: {output}')
     rps = re.search(r'Requests/sec:\s+([\d.]+)', output)
     average = re.search(r'Average:\s+([\d.]+) secs', output)
     if rps is None or average is None:
-        raise RuntimeError(output)
+        raise RuntimeError(f'could not parse hey output: {output}')
     return float(rps.group(1)), 1000 * float(average.group(1))
 
 
@@ -197,8 +206,21 @@ def _stop_app(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=5)
 
 
+def _require_hey() -> None:
+    if shutil.which('hey') is None:
+        print(
+            '`hey` not found in PATH: install it '
+            '(e.g. `go install github.com/rakyll/hey@latest`)',
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
 def run_benchmark() -> None:
-    timings = []
+    _require_hey()
+    timings: dict[str, list[list[str | float]]] = {
+        stack: [] for stack in _STACK_ORDER
+    }
     for app, modes in _APPS.items():
         for mode, (_target, endpoint) in modes.items():
             print(f'Starting {app} {mode=}')
@@ -208,18 +230,26 @@ def run_benchmark() -> None:
                 print(f'Benching {app} {mode=}')
                 rps, tpr = _run_bench(endpoint)
                 print((rps, tpr))
-                timings.append([app, mode, _MODE_STACKS[mode], rps, tpr])
+                timings[_MODE_STACKS[mode]].append([app, mode, rps, tpr])
             finally:
                 _stop_app(process)
             gc.collect()
 
-    print(
-        tabulate(
-            timings,
-            ['framework', 'mode', 'stack', 'rps', 'tpr ms'],
-            tablefmt='github',
-        ),
-    )
+    for stack in _STACK_ORDER:
+        print(f'\n=== {stack} ===')
+        print(
+            tabulate(
+                sorted(
+                    timings[stack],
+                    key=lambda row: (
+                        list(_MODE_STACKS).index(row[1]),
+                        row[0],
+                    ),
+                ),
+                ['framework', 'mode', 'rps', 'tpr ms'],
+                tablefmt='github',
+            ),
+        )
 
 
 if __name__ == '__main__':
