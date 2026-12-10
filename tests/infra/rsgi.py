@@ -110,6 +110,11 @@ class FakeProtocol:
         self.watcher_release = (
             asyncio.Event() if disconnect == 'raise' else None
         )
+        #: armed by the test to complete the watcher once the process
+        #: task is provably suspended inside the view:
+        self.disconnect_release = (
+            asyncio.Event() if disconnect == 'manual' else None
+        )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         """Iterate the stored chunks as the incoming request body."""
@@ -160,8 +165,9 @@ class FakeProtocol:
 
         async def _await_disconnect() -> None:
             """Return right away when disconnecting, block otherwise."""
-            if self._disconnect == 'now':
-                await asyncio.sleep(0)
+            if self._disconnect == 'manual':
+                assert self.disconnect_release is not None
+                await self.disconnect_release.wait()
                 return
             if self._sent is not None:
                 await self._sent.wait()

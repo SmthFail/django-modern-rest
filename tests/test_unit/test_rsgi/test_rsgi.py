@@ -747,16 +747,20 @@ async def test_rsgi_disconnect_cancels_without_response(
 ) -> None:
     """Disconnect before a response exists pairs exactly one finished.
 
-    The cancel must land while the view is still in flight, so
-    ``_handle`` never closes a response and ``__rsgi__`` pairs the
-    single ``request_finished`` itself.
+    The process task runs until the disconnect is released only once
+    the view has signalled it started, so the cancel always lands
+    inside ``_produce_response``: no response reaches the parent no
+    matter how the interpreter schedules tasks.
     """
-    protocol = make_protocol(disconnect='now')
+    protocol = make_protocol(disconnect='manual')
     body = _patch_body_from(monkeypatch, b'dangling')
+    in_view = asyncio.Event()
 
     async def _pending_view(_request: HttpRequest) -> Any:
         # a real disconnect meets an in-flight view: this await
-        # parks until cancelled, before ``_handle`` has a response:
+        # parks until cancelled, before the process task produces
+        # a response:
+        in_view.set()
         await asyncio.Event().wait()
 
     with (
@@ -766,7 +770,13 @@ async def test_rsgi_disconnect_cancels_without_response(
     ):
         handler = RSGIHandler()
         monkeypatch.setattr(handler, 'get_response_async', _pending_view)
-        await handler.__rsgi__(make_scope(path='/ok/'), protocol)
+        task = asyncio.ensure_future(
+            handler.__rsgi__(make_scope(path='/ok/'), protocol),
+        )
+        await asyncio.wait_for(in_view.wait(), 1)
+        assert protocol.disconnect_release is not None
+        protocol.disconnect_release.set()
+        await task
 
     assert not protocol.calls
     assert not protocol.transport.sent_bytes
@@ -775,75 +785,33 @@ async def test_rsgi_disconnect_cancels_without_response(
     assert finished == _HANDLERS
 
 
-def _loop_stepping_sync_to_async(
-    at_start: asyncio.Event,
-    resume: asyncio.Event,
-) -> Any:
-    """Build a ``sync_to_async`` stand-in with test-controlled suspension.
-
-    The returned factory announces each wrapped call on ``at_start`` and
-    then parks on ``resume``, so the test decides exactly when the
-    wrapped function may run and can deliver a cancellation into the
-    window before it started.
-    """
-
-    def _factory(func: Any, *, thread_sensitive: bool) -> Any:
-        async def _off_loop(*args: Any) -> Any:
-            at_start.set()
-            await resume.wait()
-            return func(*args)
-
-        return _off_loop
-
-    return _factory
-
-
-async def test_close_survives_cancel_during_close(
+async def test_rsgi_view_raises_cancelled_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cancellation landing inside the close must not skip it.
+    """A view raising ``CancelledError`` is an abort, not an error.
 
-    On shutdown granian cancels the app task; such an external
-    cancellation can land while the close is in flight, before
-    ``response.close()`` has started: the response must still be
-    closed and pair exactly one ``request_finished``.
+    The process task is then done-but-cancelled: retrieving its
+    ``exception()`` would raise and skip this frame's teardown, and a
+    ``wait`` settling cancellations must pair exactly one ``finished``
+    and still close the spool.
     """
     protocol = make_protocol()
-    held = _patch_body_from(monkeypatch)
-    at_close = asyncio.Event()
-    resume = asyncio.Event()
-    monkeypatch.setattr(
-        rsgi_module,
-        'sync_to_async',
-        _loop_stepping_sync_to_async(at_close, resume),
-    )
+    body = _patch_body_from(monkeypatch, b'dangling')
+
+    async def _cancelled_view(_request: HttpRequest) -> Any:
+        raise asyncio.CancelledError
+
     with (
         _handler_settings(),
-        _capture_signal(_FINISHED_SIGNAL) as finished_signals,
-        _capture_signal(signals.request_started) as started,
+        _capture_signal(signals.request_finished) as finished,
     ):
         handler = RSGIHandler()
-        task = asyncio.ensure_future(
-            handler.__rsgi__(make_scope(), protocol),
-        )
-        # the task is suspended inside the close, before ``close()``:
-        await asyncio.wait_for(at_close.wait(), 1)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        # only now may the offloaded close proceed: this frame was
-        # cancelled while the close was pending, so a close that
-        # still completes here can only have been detached (shielded):
-        resume.set()
-        # the detached close runs on a task this frame no longer
-        # cancels and whose watcher it never reaches: settle the loop
-        # so the shielded close can send its one signal:
-        await _let_loop_settle()
+        monkeypatch.setattr(handler, 'get_response_async', _cancelled_view)
+        await handler.__rsgi__(make_scope(path='/ok/'), protocol)
 
-    assert started == _HANDLERS
-    assert finished_signals == _HANDLERS
-    assert [call[:1] for call in protocol.calls] == [('response_bytes',)]
-    assert held.closed
+    assert not protocol.calls
+    assert body.closed
+    assert finished == _HANDLERS
 
 
 class _FailingResponseProtocol(FakeProtocol):
@@ -856,16 +824,14 @@ class _FailingResponseProtocol(FakeProtocol):
         headers: list[tuple[str, str]],
         body: bytes,
     ) -> None:
-        """Record the call, then raise while closing would still run."""
-        self.calls.append(('response_bytes', status, headers, body))
+        """Record the call, release the watcher, then fail the send."""
+        super().response_bytes(status, headers, body)
+        # the transport dies exactly when the send fails: the disconnect
+        # watch completes together with the process task, so neither
+        # outcome can be sequenced away by the scheduler:
+        assert self.watcher_release is not None
+        self.watcher_release.set()
         raise RuntimeError('process boom')
-
-
-async def _let_loop_settle() -> None:
-    """Yield the loop until every queued callback has had its step."""
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
 
 
 async def test_failed_watcher_does_not_mask_process(
@@ -873,44 +839,25 @@ async def test_failed_watcher_does_not_mask_process(
 ) -> None:
     """A failed disconnect watcher must not replace the process error.
 
-    The transport raised first; the completed watcher then cancels
-    ``_handle`` while the close is pending, and its own error must
-    not overwrite ``process boom``: the process error must still
-    propagate and the response must still close.
+    The send raises while arming the failing watcher, so both tasks
+    complete together: the watcher's ``watcher boom`` is only a
+    disconnect marker and must not surface, ``process boom`` must
+    propagate, and the body spool must still be closed on the way out.
+    Like Django, the never-delivered response is not closed and pairs
+    no ``request_finished`` on this path.
     """
-    before = set(asyncio.all_tasks())
     protocol = _FailingResponseProtocol(disconnect='raise')
     held = _patch_body_from(monkeypatch)
-    at_close = asyncio.Event()
-    resume = asyncio.Event()
-    monkeypatch.setattr(
-        rsgi_module,
-        'sync_to_async',
-        _loop_stepping_sync_to_async(at_close, resume),
-    )
     with (
         _handler_settings(),
         _capture_signal(_FINISHED_SIGNAL) as finishes,
     ):
         handler = RSGIHandler()
-        task = asyncio.ensure_future(
-            handler.__rsgi__(make_scope(), protocol),
-        )
-        # ``process boom`` is propagating and the task is suspended in
-        # the close, so the watcher's cancellation cannot lose it:
-        await asyncio.wait_for(at_close.wait(), 1)
-        assert protocol.watcher_release is not None
-        protocol.watcher_release.set()
-        # let the loop run the watcher's failure, the wait resumption
-        # and the cancellation it delivers into the close window:
-        await _let_loop_settle()
-        resume.set()
         with pytest.raises(RuntimeError, match='process boom'):
-            await task
-        await asyncio.gather(*asyncio.all_tasks().difference(before))
+            await handler.__rsgi__(make_scope(), protocol)
 
-    assert finishes == _HANDLERS
     assert held.closed
+    assert not finishes
 
 
 class _TrackedStream:
@@ -1015,8 +962,8 @@ async def test_rsgi_streaming_releases_transport(
 ) -> None:
     """The pump leaves no reference to the transport behind.
 
-    Catches a reference re-added on the protocol, the response or the
-    lifecycle; the wire's chunked terminator verifies the release itself.
+    Catches a reference re-added on the protocol or the response;
+    the wire's chunked terminator verifies the release itself.
     """
     protocol = make_protocol()
     _patch_body_from(monkeypatch)
