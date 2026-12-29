@@ -31,6 +31,7 @@ from dmr.rsgi import (
     _build_headers,
     _file_path,
     _read_body,
+    _read_body_spooled,
     _send_response,
     get_rsgi_application,
 )
@@ -160,7 +161,7 @@ def _patch_body(
 ) -> None:
     """Make ``__rsgi__`` use a pre-tracked body file."""
 
-    async def _fake_read_body(_protocol: Any) -> Any:
+    async def _fake_read_body(_scope: Any, _protocol: Any) -> Any:
         return body_file
 
     monkeypatch.setattr(rsgi_module, '_read_body', _fake_read_body)
@@ -408,7 +409,7 @@ async def test_read_body_assembles_chunks() -> None:
     """Ensure that streamed chunks are concatenated into one file."""
     chunks = [b'ab', b'cd']
     protocol = make_protocol(chunks)
-    body_file = await _read_body(protocol)
+    body_file = await _read_body_spooled(protocol)
     try:
         assert body_file.read() == b''.join(chunks)
     finally:
@@ -462,10 +463,10 @@ async def test_read_body_releases_spool_on_abort(
     )
     if abort == 'raise':
         with pytest.raises(RuntimeError, match='body boom'):
-            await _read_body(_ExplodingBody())
+            await _read_body_spooled(_ExplodingBody())
     else:
         protocol = _HangingBody()
-        task = asyncio.ensure_future(_read_body(protocol))
+        task = asyncio.ensure_future(_read_body_spooled(protocol))
         await asyncio.wait_for(protocol.started.wait(), 1)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -849,7 +850,7 @@ async def test_rsgi_sync_streams_do_not_block_loop(
     SLOW_JOURNAL.clear()
     bodies: list[tempfile.SpooledTemporaryFile[bytes]] = []
 
-    async def _fake_read_body(_protocol: Any) -> Any:
+    async def _fake_read_body(_scope: Any, _protocol: Any) -> Any:
         body = _spooled()
         bodies.append(body)
         return body
@@ -929,3 +930,264 @@ def test_get_rsgi_application() -> None:
     with _handler_settings():
         app = get_rsgi_application()
     assert isinstance(app, RSGIHandler)
+
+
+class _CallableProtocol(FakeProtocol):
+    """Protocol supporting ``await protocol()`` for buffered body reads."""
+
+    def __init__(self, payload: bytes) -> None:
+        """Store payload bytes and track whether ``__call__`` was used."""
+        super().__init__([payload])
+        self.called = False
+
+    async def __call__(self) -> bytes:
+        """Return the entire payload as one ``bytes`` object."""
+        self.called = True
+        return b''.join(self._chunks)
+
+
+class _FailingFutureProtocol(FakeProtocol):
+    """Protocol whose disconnect future fails during response send."""
+
+    def __init__(self) -> None:
+        """Start with a pending ``asyncio.Future`` for disconnects."""
+        super().__init__()
+        self.disc_fut: asyncio.Future[Any] = asyncio.Future()
+
+    @override
+    def client_disconnect(self) -> Any:
+        """Return the raw ``Future`` (like granian's ``PyFutureAwaitable``)."""
+        return self.disc_fut
+
+    @override
+    def response_bytes(
+        self,
+        status: int,
+        headers: list[tuple[str, str]],
+        body: bytes,
+    ) -> None:
+        """Record the response, then fail the disconnect future."""
+        super().response_bytes(status, headers, body)
+        self.disc_fut.set_exception(RuntimeError('fut boom'))
+
+
+class _FutureDisconnectProtocol(FakeProtocol):
+    """Protocol returning a controllable raw ``asyncio.Future``."""
+
+    def __init__(self) -> None:
+        """Start with a pending ``asyncio.Future`` for disconnects."""
+        super().__init__()
+        self.disc_fut: asyncio.Future[Any] = asyncio.Future()
+
+    @override
+    def client_disconnect(self) -> Any:
+        """Return the controllable disconnect future."""
+        return self.disc_fut
+
+
+def test_duplicate_cookie_headers() -> None:
+    """Ensure duplicate ``cookie`` headers merge with ``'; '``."""
+    headers = FakeHeaders([
+        ('host', 'testserver'),
+        ('cookie', 'a=1'),
+        ('cookie', 'b=2'),
+    ])
+    scope = make_scope(headers=headers)
+    request, stream = _make_request(scope)
+    try:
+        assert request.META['HTTP_COOKIE'] == 'a=1; b=2'
+        assert request.COOKIES == {'a': '1', 'b': '2'}
+    finally:
+        request.close()
+    assert stream.closed is True
+
+
+async def test_read_body_fast_in_memory() -> None:
+    """Ensure bodyless and small buffered requests use ``BytesIO``."""
+    get_proto = _CallableProtocol(b'')
+    body = await _read_body(make_scope(method='GET'), get_proto)
+    try:
+        assert isinstance(body, io.BytesIO)
+        assert body.read() == b''
+        assert not get_proto.called
+    finally:
+        body.close()
+
+    small_proto = _CallableProtocol(b'hello')
+    small_scope = make_scope(
+        method='POST',
+        headers=[('content-length', '5')],
+    )
+    body = await _read_body(small_scope, small_proto)
+    try:
+        assert isinstance(body, io.BytesIO)
+        assert body.read() == b'hello'
+        assert small_proto.called
+    finally:
+        body.close()
+
+
+async def test_read_body_fast_fallbacks() -> None:
+    """Ensure chunked, oversized, invalid, and non-callable fall back."""
+    chunked_proto = _CallableProtocol(b'chunked')
+    chunked_scope = make_scope(
+        method='POST',
+        headers=[('transfer-encoding', 'chunked')],
+    )
+    body = await _read_body(chunked_scope, chunked_proto)
+    try:
+        assert isinstance(body, tempfile.SpooledTemporaryFile)
+        assert body.read() == b'chunked'
+        assert not chunked_proto.called
+    finally:
+        body.close()
+
+    with override_settings(FILE_UPLOAD_MAX_MEMORY_SIZE=4):
+        big_proto = _CallableProtocol(b'12345')
+        big_scope = make_scope(
+            method='POST',
+            headers=[('content-length', '5')],
+        )
+        body = await _read_body(big_scope, big_proto)
+        try:
+            assert isinstance(body, tempfile.SpooledTemporaryFile)
+            assert body.read() == b'12345'
+            assert not big_proto.called
+        finally:
+            body.close()
+
+    bad_proto = _CallableProtocol(b'abc')
+    bad_scope = make_scope(
+        method='POST',
+        headers=[('content-length', 'nope')],
+    )
+    body = await _read_body(bad_scope, bad_proto)
+    try:
+        assert isinstance(body, tempfile.SpooledTemporaryFile)
+        assert body.read() == b'abc'
+        assert not bad_proto.called
+    finally:
+        body.close()
+
+    non_callable_proto = make_protocol([b'noncall'])
+    non_callable_scope = make_scope(
+        method='POST',
+        headers=[('content-length', '7')],
+    )
+    body = await _read_body(non_callable_scope, non_callable_proto)
+    try:
+        assert isinstance(body, tempfile.SpooledTemporaryFile)
+        assert body.read() == b'noncall'
+    finally:
+        body.close()
+
+
+async def test_handler_fast_path_bodyless_get() -> None:
+    """Ensure ``__rsgi__`` handles bodyless GET via ``BytesIO`` fast-path."""
+    protocol = make_protocol()
+    with _handler_settings():
+        handler = RSGIHandler()
+        await handler.__rsgi__(make_scope(method='GET', path='/ok/'), protocol)
+    (call,) = protocol.calls
+    assert call[0] == 'response_bytes'
+    assert call[1] == 200
+    assert call[3] == b'ok'
+
+
+async def test_future_watcher_failure_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover non-Task Future watcher (like granian's PyFutureAwaitable)."""
+    proto_fail = _FailingFutureProtocol()
+    with _handler_settings():
+        handler = RSGIHandler()
+        await handler.__rsgi__(
+            make_scope(method='GET', path='/ok/'),
+            proto_fail,
+        )
+    assert proto_fail.calls[0][0] == 'response_bytes'
+
+    await _check_cancelled_future_watcher(monkeypatch)
+
+
+async def _check_cancelled_future_watcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proto_cancel = _FutureDisconnectProtocol()
+    with _handler_settings():
+        handler = RSGIHandler()
+
+        async def _cancel_watcher_view(_req: HttpRequest) -> HttpResponse:
+            proto_cancel.disc_fut.cancel()
+            return HttpResponse('ok')
+
+        monkeypatch.setattr(
+            handler,
+            'get_response_async',
+            _cancel_watcher_view,
+        )
+        await handler.__rsgi__(
+            make_scope(method='GET', path='/ok/'),
+            proto_cancel,
+        )
+    assert proto_cancel.calls[0][0] == 'response_bytes'
+
+
+async def test_process_cancel_and_watcher_uncancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover ``CancelledError`` when not disconnected and watcher uncancel."""
+
+    async def _raise_cancel(*_args: Any, **_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(rsgi_module, '_send_response', _raise_cancel)
+    with _handler_settings():
+        handler = RSGIHandler()
+        scope = make_scope(method='GET', path='/ok/')
+        bio = io.BytesIO(b'')
+        req = RSGIRequest(scope, bio)
+        task = asyncio.current_task()
+        assert task is not None
+        callback = rsgi_module._DisconnectCallback(task)
+        resp = await handler._process(
+            req,
+            make_protocol(),
+            on_disconnect=callback,
+            current_task=task,
+        )
+        assert resp.status_code == 200
+        req.close()
+
+    done_fut: asyncio.Future[None] = asyncio.Future()
+    done_fut.set_result(None)
+    callback.disconnected = True
+    task.cancel()
+    await rsgi_module._cleanup_watcher(done_fut, callback, task)
+    assert task.cancelling() == 0
+
+
+async def test_on_disconnect_with_no_current_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure ``_on_disconnect`` handles ``asyncio.current_task() is None``."""
+    proto_none_task = _FutureDisconnectProtocol()
+    monkeypatch.setattr(asyncio, 'current_task', lambda: None)
+    with _handler_settings():
+        handler = RSGIHandler()
+
+        async def _trigger_disconnect(_req: HttpRequest) -> HttpResponse:
+            proto_none_task.disc_fut.set_result(None)
+            await asyncio.sleep(0)
+            return HttpResponse('ok')
+
+        monkeypatch.setattr(
+            handler,
+            'get_response_async',
+            _trigger_disconnect,
+        )
+        await handler.__rsgi__(
+            make_scope(method='GET', path='/ok/'),
+            proto_none_task,
+        )
+    assert proto_none_task.calls[0][0] == 'response_bytes'
