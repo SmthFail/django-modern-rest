@@ -8,7 +8,7 @@ DEFAULT_HEADERS: tuple[tuple[str, str], ...] = (('host', 'testserver'),)
 
 
 class FakeHeaders:
-    """Mimics granian's Headers: unique ``keys()`` + ``get_all()``."""
+    """Mimics granian's Headers: keys, get_all, items, and get."""
 
     def __init__(self, pairs: list[tuple[str, str]]) -> None:
         """Store the raw header pairs to serve from."""
@@ -25,6 +25,18 @@ class FakeHeaders:
     def get_all(self, name: str) -> list[str]:
         """Return every value stored under ``name``."""
         return [value for key, value in self._pairs if key == name]
+
+    def items(self) -> list[tuple[str, str]]:
+        """Return all raw header name/value pairs in arrival order."""
+        return list(self._pairs)
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        """Return the first value matching ``name`` case-insensitively."""
+        lowered = name.lower()
+        for key, value in self._pairs:
+            if key.lower() == lowered:
+                return value
+        return default
 
 
 class FakeScope:

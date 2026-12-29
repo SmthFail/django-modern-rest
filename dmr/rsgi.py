@@ -1,8 +1,9 @@
 import asyncio
 import contextlib
+import functools
+import io
 import pathlib
 import tempfile
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 import django
@@ -23,17 +24,55 @@ from django.utils.functional import cached_property
 from typing_extensions import override
 
 _CHUNK_SIZE = 65536
+_MAX_HEADER_CACHE_SIZE = 512
+_BODYLESS_METHODS = frozenset(('GET', 'HEAD', 'OPTIONS', 'DELETE'))
 
 
-def _split_host_port(value: str) -> tuple[str, int]:
+def _close_response(response: HttpResponseBase) -> None:
+    response.close()
+
+
+def _drain_sync_chunks(chunks: Any) -> list[Any]:
+    return list(chunks)
+
+
+_sync_close_response = sync_to_async(_close_response, thread_sensitive=False)
+_sync_drain_stream = sync_to_async(_drain_sync_chunks, thread_sensitive=False)
+
+
+@functools.lru_cache(maxsize=_MAX_HEADER_CACHE_SIZE)
+def _header_to_meta_key(name: str) -> str | None:
+    # Prevent spoofing via ambiguity between underscores and hyphens;
+    # same rule as Django's ASGI request.
+    if '_' in name:
+        return None
+    lowered = name.lower()
+    if lowered == 'content-length':
+        return 'CONTENT_LENGTH'
+    if lowered == 'content-type':
+        return 'CONTENT_TYPE'
+    flat = lowered.upper().replace('-', '_')
+    return f'HTTP_{flat}'
+
+
+def _split_host_port(value: str) -> tuple[str, str]:
     # RSGI handle {address}:{port}
     host, _, port = value.rpartition(':')
     if not host:
-        return value, 0
-    return host, int(port)
+        return value, '0'
+    return host, port
 
 
-async def _read_body(protocol: Any) -> tempfile.SpooledTemporaryFile[bytes]:
+def _parse_content_length(raw: str) -> int:
+    try:
+        return int(raw)
+    except ValueError:
+        return -1
+
+
+async def _read_body_spooled(
+    protocol: Any,
+) -> tempfile.SpooledTemporaryFile[bytes]:
     """Read the whole request body into a spooled temporary file.
 
     The caller owns the returned file and must close it.
@@ -55,6 +94,24 @@ async def _read_body(protocol: Any) -> tempfile.SpooledTemporaryFile[bytes]:
     return body_file
 
 
+async def _read_body(scope: Any, protocol: Any) -> Any:
+    """Use ``BytesIO`` fast-path for bodyless and small buffered requests."""
+    headers = scope.headers
+    if headers.get('transfer-encoding') is not None:
+        return await _read_body_spooled(protocol)
+    cl = headers.get('content-length')
+    is_bodyless = cl is None and scope.method.upper() in _BODYLESS_METHODS
+    if cl == '0' or is_bodyless:
+        return io.BytesIO(b'')
+    if cl is None or not callable(protocol):
+        return await _read_body_spooled(protocol)
+    length = _parse_content_length(cl)
+    if 0 <= length <= settings.FILE_UPLOAD_MAX_MEMORY_SIZE:
+        body_reader: Any = protocol
+        return io.BytesIO(await body_reader())
+    return await _read_body_spooled(protocol)
+
+
 class RSGIRequest(HttpRequest):
     """Decode an RSGI scope into a request and wrap its body handling.
 
@@ -68,10 +125,12 @@ class RSGIRequest(HttpRequest):
 
     def __init__(self, scope: Any, body_file: Any) -> None:
         """Build the request from an RSGI scope and its spooled body file."""
+        script_name = settings.FORCE_SCRIPT_NAME or ''
+        path = scope.path
         self.method = scope.method.upper()
-        self.path = scope.path
-        self.script_name = settings.FORCE_SCRIPT_NAME or ''
-        self.path_info = scope.path.removeprefix(self.script_name)
+        self.path = path
+        self.script_name = script_name
+        self.path_info = path.removeprefix(script_name) if script_name else path
         self._read_started = False
         self._post_parse_error = False
         self.resolver_match = None
@@ -83,38 +142,35 @@ class RSGIRequest(HttpRequest):
         #: This is the RSGI counterpart of ``WSGIRequest.environ``.
         self.rsgi_scope = scope
 
-        self.META: dict[str, Any] = {
+        meta: dict[str, Any] = {
             'REQUEST_METHOD': self.method,
             'QUERY_STRING': scope.query_string,
-            'SCRIPT_NAME': self.script_name,
+            'SCRIPT_NAME': script_name,
             'PATH_INFO': self.path_info,
             'SERVER_NAME': server_name,
-            'SERVER_PORT': str(server_port),
+            'SERVER_PORT': server_port,
             'REMOTE_ADDR': client_name,
             'REMOTE_HOST': client_name,
-            'REMOTE_PORT': str(client_port),
+            'REMOTE_PORT': client_port,
             'wsgi.multithread': True,
             'wsgi.multiprocess': True,
         }
-        # ``granian Headers`` is not a ``dict``, ``keys()`` is the API:
-        for name in scope.headers.keys():  # noqa: SIM118
-            # Prevent spoofing via ambiguity between underscores and
-            # hyphens; same rule as Django's ASGI request.
-            # Such headers are invisible to the application.
-            if '_' in name:
+        # Single pass over ``granian`` ``RSGIHeaders.items()``:
+        for name, value in scope.headers.items():
+            meta_key = _header_to_meta_key(name)
+            if meta_key is None:
                 continue
-            joined = ','.join(scope.headers.get_all(name))
-            lowered = name.lower()
-            if lowered == 'content-length':
-                self.META['CONTENT_LENGTH'] = joined
-            elif lowered == 'content-type':
-                self.META['CONTENT_TYPE'] = joined
+            existing = meta.get(meta_key)
+            if existing is None:
+                meta[meta_key] = value
+            elif meta_key == 'HTTP_COOKIE':
+                meta[meta_key] = f'{existing}; {value}'
             else:
-                flat = name.upper().replace('-', '_')
-                self.META[f'HTTP_{flat}'] = joined
+                meta[meta_key] = f'{existing},{value}'
 
+        self.META = meta
         # missing in stubs, hence ignore:
-        self._set_content_type_params(self.META)  # type: ignore[attr-defined]
+        self._set_content_type_params(meta)  # type: ignore[attr-defined]
         self._stream = body_file
 
     def _get_scheme(self) -> str:
@@ -165,10 +221,11 @@ def _build_headers(response: HttpResponseBase) -> list[tuple[str, str]]:
         (name, str(value))  # pyrefly: ignore[unnecessary-type-conversion]
         for name, value in response.items()
     ]
-    headers.extend(
-        ('set-cookie', value.OutputString())
-        for value in response.cookies.values()
-    )
+    cookies = response.cookies
+    if cookies:
+        headers.extend(
+            ('set-cookie', value.OutputString()) for value in cookies.values()
+        )
     return headers
 
 
@@ -193,11 +250,7 @@ async def _send_stream(
                 async for chunk in stream:
                     await transport.send_bytes(chunk)
         else:
-            drain: Callable[[Any], Awaitable[Any]] = sync_to_async(
-                list,
-                thread_sensitive=False,
-            )
-            for chunk in await drain(chunks):
+            for chunk in await _sync_drain_stream(chunks):
                 await transport.send_bytes(chunk)
     finally:
         # granian finalizes the RSGI stream when the transport is
@@ -230,27 +283,42 @@ async def _send_response(response: HttpResponseBase, protocol: Any) -> None:
     protocol.response_bytes(response.status_code, headers, body)
 
 
-async def _settle_tasks(tasks: list[asyncio.Future[Any]]) -> None:
-    """Retrieve completed task outcomes, cancel the pending ones.
+class _DisconnectCallback:
+    """Done-callback cancelling the active request task on disconnect."""
 
-    The disconnect future completing is granian's abort marker: outcomes
-    are only retrieved here, never raised, so a failing watcher can
-    never mask the process outcome that ``__rsgi__`` re-raises via
-    ``process.result()``.
-    """
-    # Allow views to handle cancellation. ``asyncio.wait`` instead of
-    # awaiting each task: swallowing ``CancelledError`` here makes
-    # coverage 7.18's 3.11 C tracer lose the caller's lines.
-    pending = [task for task in tasks if not task.done()]
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.wait(pending)
-    for task in tasks:
-        # ``exception()`` raises on done-cancelled: skip it,
-        # ``process.result()`` pairs the signal.
-        if not task.cancelled():
-            task.exception()
+    __slots__ = ('_task', 'disconnected')
+
+    def __init__(self, task: asyncio.Task[Any] | None) -> None:
+        self._task = task
+        self.disconnected = False
+
+    def __call__(self, fut: Any) -> None:
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        self.disconnected = True
+        if self._task is not None:
+            self._task.cancel()
+
+
+async def _cleanup_watcher(
+    watcher: Any,
+    callback: _DisconnectCallback,
+    current_task: asyncio.Task[Any] | None,
+) -> None:
+    watcher.remove_done_callback(callback)
+    if not watcher.done():
+        watcher.cancel()
+    if (
+        callback.disconnected
+        and current_task is not None
+        and current_task.cancelling()
+    ):
+        current_task.uncancel()
+    if isinstance(watcher, asyncio.Task):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher
+    elif not watcher.cancelled():
+        watcher.exception()
 
 
 class RSGIHandler(BaseHandler):
@@ -265,10 +333,36 @@ class RSGIHandler(BaseHandler):
         super().__init__()
         self.load_middleware(is_async=True)
 
+    async def _run_with_disconnect(
+        self,
+        request: RSGIRequest,
+        protocol: Any,
+    ) -> HttpResponseBase | None:
+        # granian returns a future (``PyFutureAwaitable``), not a
+        # coroutine, so ``create_task`` would raise here:
+        watcher = asyncio.ensure_future(protocol.client_disconnect())
+        current_task = asyncio.current_task()
+        on_disconnect = _DisconnectCallback(current_task)
+        watcher.add_done_callback(on_disconnect)
+        try:
+            return await self._process(
+                request,
+                protocol,
+                on_disconnect=on_disconnect,
+                current_task=current_task,
+            )
+        except asyncio.CancelledError:
+            return None
+        finally:
+            await _cleanup_watcher(watcher, on_disconnect, current_task)
+
     async def _process(
         self,
         request: RSGIRequest,
         protocol: Any,
+        *,
+        on_disconnect: _DisconnectCallback | None = None,
+        current_task: asyncio.Task[Any] | None = None,
     ) -> HttpResponseBase:
         """Produce and send the response for one request.
 
@@ -281,11 +375,16 @@ class RSGIHandler(BaseHandler):
         if isinstance(response, FileResponse):
             response.block_size = self.chunk_size
         # A cancelled send is expected: keep the explicit branch.
-        try:  # noqa: SIM105
+        try:
             await _send_response(response, protocol)
         except asyncio.CancelledError:
             # Client disconnected: the parent closes the response.
-            pass  # noqa: WPS420
+            if (
+                current_task is not None
+                and on_disconnect is not None
+                and on_disconnect.disconnected
+            ):
+                current_task.uncancel()
         return response
 
     async def _produce_response(
@@ -307,32 +406,24 @@ class RSGIHandler(BaseHandler):
 
         set_script_prefix(settings.FORCE_SCRIPT_NAME or '')
         # RSGI has no disconnect messages on the body stream:
-        body_file = await _read_body(protocol)
+        body_file = await _read_body(scope, protocol)
         await signals.request_started.asend(  # codespell:ignore
             sender=self.__class__,
             scope=scope,
         )
         request = self.request_class(scope, body_file)
-        # granian returns a future (``PyFutureAwaitable``), not a
-        # coroutine, so ``create_task`` would raise here:
-        watcher = asyncio.ensure_future(protocol.client_disconnect())
-        process = asyncio.create_task(self._process(request, protocol))
-        tasks: list[asyncio.Future[Any]] = [watcher, process]
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        await _settle_tasks(tasks)
         try:
-            response = process.result()
-        except asyncio.CancelledError:
-            # No response was produced: this frame owns the signal.
-            await signals.request_finished.asend(  # codespell:ignore
-                sender=self.__class__,
-            )
-        else:
-            # A stream may have closed itself in its generator
-            # ``finally``; ``close()`` is not idempotent and sends
-            # ``request_finished`` on every call:
-            if not response.closed:
-                await sync_to_async(response.close, thread_sensitive=False)()
+            response = await self._run_with_disconnect(request, protocol)
+            if response is None:
+                # No response was produced: this frame owns the signal.
+                await signals.request_finished.asend(  # codespell:ignore
+                    sender=self.__class__,
+                )
+            elif not response.closed:
+                # A stream may have closed itself in its generator
+                # ``finally``; ``close()`` is not idempotent and sends
+                # ``request_finished`` on every call:
+                await _sync_close_response(response)
         finally:
             # close after the process task: its stream may read the body:
             body_file.close()
